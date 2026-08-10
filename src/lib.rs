@@ -1,10 +1,12 @@
 //! Line-oriented hex dump rendering.
 //!
 //! A dump line carries three columns: the offset, the hex bytes and an ASCII
-//! gutter. Rendering is kept separate from input handling so the formatting
-//! rules can be exercised without touching the filesystem.
+//! gutter. [`dump`] wraps the reader in a [`BufReader`] and writes one line per
+//! chunk, so inputs larger than memory are fine. [`render_line`] is exposed
+//! separately for callers that already hold the bytes.
 
 use std::fmt;
+use std::io::{self, BufReader, Read, Write};
 
 /// Largest number of bytes accepted per line.
 pub const MAX_WIDTH: usize = 64;
@@ -61,6 +63,15 @@ impl fmt::Display for LayoutError {
 
 impl std::error::Error for LayoutError {}
 
+/// Totals reported after a successful run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DumpStats {
+    /// Bytes written in total.
+    pub bytes: u64,
+    /// Number of rendered lines.
+    pub lines: u64,
+}
+
 /// Check that a layout can be rendered.
 pub fn validate(opts: &DumpOptions) -> Result<(), LayoutError> {
     if !(MIN_WIDTH..=MAX_WIDTH).contains(&opts.width) {
@@ -105,4 +116,46 @@ pub fn render_line(offset: u64, bytes: &[u8], opts: &DumpOptions) -> String {
     }
     line.push('|');
     line
+}
+
+/// Read exactly one chunk, retrying interrupted reads.
+fn fill<R: Read>(reader: &mut R, chunk: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < chunk.len() {
+        match reader.read(&mut chunk[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+/// Stream `reader` through a buffered reader, writing one line per chunk.
+pub fn dump<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    opts: &DumpOptions,
+) -> io::Result<DumpStats> {
+    let width = opts.width.max(MIN_WIDTH);
+    let mut reader = BufReader::with_capacity(width * 32, reader);
+    let mut chunk = vec![0u8; width];
+    let mut offset = opts.start_offset;
+    let mut stats = DumpStats::default();
+    loop {
+        let filled = fill(&mut reader, &mut chunk)?;
+        if filled == 0 {
+            break;
+        }
+        let line = render_line(offset, &chunk[..filled], opts);
+        writeln!(writer, "{line}")?;
+        offset = offset.wrapping_add(filled as u64);
+        stats.bytes += filled as u64;
+        stats.lines += 1;
+        if filled < chunk.len() {
+            break;
+        }
+    }
+    Ok(stats)
 }
