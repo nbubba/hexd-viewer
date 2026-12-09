@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 
 use hexd::{dump, format_offset, render_line, validate, DumpOptions, DumpStats, LayoutError};
 
@@ -87,4 +87,44 @@ fn start_offset_shifts_the_first_line() {
     dump(Cursor::new(b"ab".to_vec()), &mut out, &options).expect("dump succeeds");
     let text = String::from_utf8(out).expect("ascii output");
     assert!(text.starts_with("00001000  61 62 "));
+}
+
+struct FlakyReader {
+    data: Vec<u8>,
+    interrupted: bool,
+}
+
+impl Read for FlakyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.interrupted {
+            self.interrupted = true;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "wake up"));
+        }
+        let take = self.data.len().min(buf.len());
+        buf[..take].copy_from_slice(&self.data[..take]);
+        self.data.drain(..take);
+        Ok(take)
+    }
+}
+
+#[test]
+fn interrupted_reads_are_retried() {
+    let reader = FlakyReader { data: b"nginx".to_vec(), interrupted: false };
+    let mut out = Vec::new();
+    let stats = dump(reader, &mut out, &opts(16)).expect("dump succeeds");
+    assert_eq!(stats.bytes, 5);
+    let text = String::from_utf8(out).expect("ascii output");
+    assert!(text.starts_with("00000000  6e 67 69 6e 78 "));
+}
+
+#[test]
+fn partial_final_line_is_still_rendered() {
+    let data: Vec<u8> = (0u8..20).collect();
+    let mut out = Vec::new();
+    let stats = dump(Cursor::new(data), &mut out, &opts(16)).expect("dump succeeds");
+    assert_eq!(stats.bytes, 20);
+    assert_eq!(stats.lines, 2);
+    let text = String::from_utf8(out).expect("ascii output");
+    let last = text.lines().last().expect("second line");
+    assert!(last.starts_with("00000010  10 11 12 13 "));
 }
